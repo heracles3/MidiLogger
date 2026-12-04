@@ -17,6 +17,7 @@
 #include <cwchar>
 #include <cmath>
 #include <algorithm>
+#include "pluginterfaces/vst/ivstmessage.h"
 
 using namespace Steinberg;
 using namespace Steinberg::Vst;
@@ -131,6 +132,20 @@ public:
         IBStreamer s (state, kLittleEndian);
         for (int i = 0; i < kNumParams; i++) s.writeDouble (pn[i]);
         return kResultOk;
+    }
+    tresult PLUGIN_API notify (IMessage* msg) SMTG_OVERRIDE
+    {
+        if (!msg) return kInvalidArgument;
+        if (std::strcmp (msg->getMessageID (), "SubSynthParam") == 0)
+        {
+            int64 id = -1; double val = 0;
+            if (msg->getAttributes ()->getInt ("id", id) == kResultOk &&
+                msg->getAttributes ()->getFloat ("value", val) == kResultOk &&
+                id >= 0 && id < kNumParams)
+                pn[id] = std::min (1.0, std::max (0.0, val));
+            return kResultOk;
+        }
+        return AudioEffect::notify (msg);
     }
 
     tresult PLUGIN_API process (ProcessData& data) SMTG_OVERRIDE
@@ -286,10 +301,12 @@ static void paramText (int id, double x, wchar_t* b, size_t n)
     }
 }
 
+struct ParamSender { virtual void sendParam (int id, double x) = 0; };
+
 class SynthView : public FObject, public IPlugView
 {
 public:
-    SynthView (EditController* c) : ctrl (c) {}
+        SynthView (EditController* c, ParamSender* s) : ctrl (c), sender (s) {}
 
     tresult PLUGIN_API isPlatformTypeSupported (FIDString type) SMTG_OVERRIDE
     { return std::strcmp (type, kPlatformTypeHWND) == 0 ? kResultTrue : kResultFalse; }
@@ -328,6 +345,7 @@ private:
     static constexpr int kW = 540, kH = 290;
     static constexpr const wchar_t* kClass = L"SubSynthViewClass";
     EditController* ctrl;
+    ParamSender* sender;
     HWND hwnd = nullptr;
     HWND ctl[kNumParams] {};
     HWND txt[kNumParams] {};
@@ -406,6 +424,7 @@ private:
         ctrl->beginEdit (i);
         ctrl->setParamNormalized (i, x);
         ctrl->performEdit (i, x);
+                if (sender) sender->sendParam (i, x);
         ctrl->endEdit (i);
     }
 
@@ -428,7 +447,7 @@ private:
     }
 };
 
-class SynthController : public EditController
+class SynthController : public EditController, public ParamSender
 {
 public:
     static FUnknown* createInstance (void*) { return (IEditController*)new SynthController; }
@@ -458,10 +477,21 @@ public:
         }
         return kResultOk;
     }
+    void sendParam (int id, double x) SMTG_OVERRIDE
+    {
+        if (IMessage* m = allocateMessage ())
+        {
+            m->setMessageID ("SubSynthParam");
+            m->getAttributes ()->setInt ("id", id);
+            m->getAttributes ()->setFloat ("value", x);
+            sendMessage (m);
+            m->release ();
+        }
+    }
 
     IPlugView* PLUGIN_API createView (FIDString name) SMTG_OVERRIDE
     {
-        if (name && std::strcmp (name, ViewType::kEditor) == 0) return new SynthView (this);
+        if (name && std::strcmp (name, ViewType::kEditor) == 0) return new SynthView (this, this);
         return nullptr;
     }
 };
