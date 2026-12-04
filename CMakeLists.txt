@@ -1,20 +1,14 @@
-cmake_minimum_required(VERSION 3.22)
-project(MidiLogger VERSION 0.1.0)
+cmake_minimum_required(VERSION 3.25)
+project(MidiLogger VERSION 1.0.0)
 
-include(FetchContent)
-FetchContent_Declare(JUCE GIT_REPOSITORY https://github.com/juce-framework/JUCE.git GIT_TAG 8.0.4)
-FetchContent_MakeAvailable(JUCE)
+set(SMTG_ENABLE_VSTGUI_SUPPORT OFF CACHE BOOL "" FORCE)
+set(SMTG_CREATE_PLUGIN_LINK OFF CACHE BOOL "" FORCE)
+set(SMTG_RUN_VST_VALIDATOR OFF CACHE BOOL "" FORCE)
+set(SMTG_ADD_VST3_HOSTING_SAMPLES OFF CACHE BOOL "" FORCE)
+set(SMTG_ADD_VST3_PLUGINS_SAMPLES OFF CACHE BOOL "" FORCE)
 
-juce_add_plugin(MidiLogger
-    IS_SYNTH TRUE
-    NEEDS_MIDI_INPUT TRUE
-    FORMATS VST3
-    PRODUCT_NAME "MidiLogger")
+add_subdirectory(vst3sdk)
+smtg_enable_vst3_sdk()
 
-target_sources(MidiLogger PRIVATE Logger.cpp)
-
-target_link_libraries(MidiLogger
-    PRIVATE juce::juce_audio_utils juce::juce_audio_processors
-    PUBLIC juce::juce_recommended_config_flags)
-
-target_compile_definitions(MidiLogger PUBLIC JUCE_WEB_BROWSER=0 JUCE_VST3_CAN_REPLACE_VST2=0)
+smtg_add_vst3plugin(MidiLogger Logger.cpp)
+target_link_libraries(MidiLogger PRIVATE sdk)
