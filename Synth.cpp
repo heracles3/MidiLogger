@@ -1,14 +1,22 @@
+#define NOMINMAX
 #include "public.sdk/source/vst/vstaudioeffect.h"
 #include "public.sdk/source/vst/vsteditcontroller.h"
 #include "public.sdk/source/main/pluginfactory.h"
 #include "pluginterfaces/vst/ivstevents.h"
 #include "pluginterfaces/vst/ivstaudioprocessor.h"
+#include "pluginterfaces/vst/ivstparameterchanges.h"
+#include "pluginterfaces/gui/iplugview.h"
+#include "base/source/fstreamer.h"
+#include "base/source/fobject.h"
+#include <windows.h>
+#include <commctrl.h>
+#pragma comment(lib, "comctl32.lib")
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <cmath>
 #include <algorithm>
-#include <string>
 
 using namespace Steinberg;
 using namespace Steinberg::Vst;
@@ -16,67 +24,49 @@ using namespace Steinberg::Vst;
 static const FUID ProcUID (0x53554253, 0x594E5448, 0x50524F43, 0x00000001);
 static const FUID CtrlUID (0x53554253, 0x594E5448, 0x43545252, 0x00000002);
 
+enum { kWave, kAttack, kDecay, kSustain, kRelease, kCutoff, kKeyfollow, kGain, kNumParams };
+
+static double timeFromNorm (double x)   { return 0.001 * std::pow (5000.0, x); }
+static double normFromTime (double t)   { return std::log (t / 0.001) / std::log (5000.0); }
+static double cutoffFromNorm (double x) { return 20.0 * std::pow (1000.0, x); }
+static double normFromCutoff (double f) { return std::log (f / 20.0) / std::log (1000.0); }
+static double gainFromNorm (double x)   { return -36.0 + 42.0 * x; }
+static double normFromGain (double g)   { return (g + 36.0) / 42.0; }
+
+static double defaultNorm (int i)
+{
+    switch (i)
+    {
+        case kWave: return 0.0;
+        case kAttack: return normFromTime (0.01);
+        case kDecay: return normFromTime (0.2);
+        case kSustain: return 0.7;
+        case kRelease: return normFromTime (0.3);
+        case kCutoff: return normFromCutoff (4000.0);
+        case kKeyfollow: return 0.5;
+        default: return normFromGain (-12.0);
+    }
+}
+
 struct Params
 {
-    int wave = 0;            // 0 saw, 1 sine, 2 square, 3 triangle
+    int wave = 0;
     float a = 0.01f, d = 0.2f, s = 0.7f, r = 0.3f;
     float cutoff = 4000.f, kf = 0.5f, gain = -12.f;
 };
 
-static std::string trim (std::string s)
+static Params fromNorm (const double* pn)
 {
-    const char* ws = " \t\r\n";
-    size_t b = s.find_first_not_of (ws);
-    if (b == std::string::npos) return "";
-    size_t e = s.find_last_not_of (ws);
-    return s.substr (b, e - b + 1);
-}
-
-static void loadParams (const std::string& p1, const std::string& p2, Params& p)
-{
-    FILE* f = std::fopen (p1.c_str (), "r");
-    if (!f) f = std::fopen (p2.c_str (), "r");
-    if (!f)
-    {
-        f = std::fopen (p1.c_str (), "w");
-        if (!f) f = std::fopen (p2.c_str (), "w");
-        if (f)
-        {
-            std::fputs ("wave=saw\nattack=0.01\ndecay=0.2\nsustain=0.7\nrelease=0.3\n"
-                        "cutoff=4000\nkeyfollow=0.5\ngain=-12\n"
-                        "# wave: saw, sine, square, triangle\n"
-                        "# attack/decay/release in Sekunden, sustain 0..1\n"
-                        "# cutoff in Hz, keyfollow 0..1, gain in dB\n", f);
-            std::fclose (f);
-        }
-        return;
-    }
-    char line[256];
-    while (std::fgets (line, sizeof line, f))
-    {
-        std::string s (line);
-        size_t eq = s.find ('=');
-        if (eq == std::string::npos) continue;
-        std::string k = trim (s.substr (0, eq)), v = trim (s.substr (eq + 1));
-        std::transform (k.begin (), k.end (), k.begin (), ::tolower);
-        std::transform (v.begin (), v.end (), v.begin (), ::tolower);
-        float x = (float)std::atof (v.c_str ());
-        if (k == "wave")
-        {
-            if (v == "saw") p.wave = 0;
-            else if (v == "sine") p.wave = 1;
-            else if (v == "square") p.wave = 2;
-            else if (v == "triangle") p.wave = 3;
-        }
-        else if (k == "attack") p.a = std::max (0.0005f, x);
-        else if (k == "decay") p.d = std::max (0.0005f, x);
-        else if (k == "sustain") p.s = std::min (1.f, std::max (0.f, x));
-        else if (k == "release") p.r = std::max (0.0005f, x);
-        else if (k == "cutoff") p.cutoff = std::min (20000.f, std::max (20.f, x));
-        else if (k == "keyfollow") p.kf = std::min (1.f, std::max (0.f, x));
-        else if (k == "gain") p.gain = x;
-    }
-    std::fclose (f);
+    Params p;
+    p.wave = std::min (3, std::max (0, (int)(pn[kWave] * 3.0 + 0.5)));
+    p.a = (float)timeFromNorm (pn[kAttack]);
+    p.d = (float)timeFromNorm (pn[kDecay]);
+    p.s = (float)pn[kSustain];
+    p.r = (float)timeFromNorm (pn[kRelease]);
+    p.cutoff = (float)cutoffFromNorm (pn[kCutoff]);
+    p.kf = (float)pn[kKeyfollow];
+    p.gain = (float)gainFromNorm (pn[kGain]);
+    return p;
 }
 
 static double polyBlep (double t, double dt)
@@ -102,7 +92,11 @@ struct Voice
 class SynthProcessor : public AudioEffect
 {
 public:
-    SynthProcessor () { setControllerClass (CtrlUID); }
+    SynthProcessor ()
+    {
+        setControllerClass (CtrlUID);
+        for (int i = 0; i < kNumParams; i++) pn[i] = defaultNorm (i);
+    }
     static FUnknown* createInstance (void*) { return (IAudioProcessor*)new SynthProcessor; }
 
     tresult PLUGIN_API initialize (FUnknown* context) SMTG_OVERRIDE
@@ -111,11 +105,6 @@ public:
         if (r != kResultOk) return r;
         addEventInput (STR16 ("Event In"), 16);
         addAudioOutput (STR16 ("Stereo Out"), SpeakerArr::kStereo);
-        const char* home = std::getenv ("USERPROFILE");
-        std::string base = home ? home : "C:";
-        path1 = base + "\\Desktop\\SubSynth.ini";
-        path2 = base + "\\SubSynth.ini";
-        loadParams (path1, path2, cur);
         return kResultOk;
     }
 
@@ -125,8 +114,42 @@ public:
         return AudioEffect::setupProcessing (s);
     }
 
+    tresult PLUGIN_API setState (IBStream* state) SMTG_OVERRIDE
+    {
+        IBStreamer s (state, kLittleEndian);
+        for (int i = 0; i < kNumParams; i++)
+        {
+            double d;
+            if (!s.readDouble (d)) return kResultFalse;
+            pn[i] = std::min (1.0, std::max (0.0, d));
+        }
+        return kResultOk;
+    }
+
+    tresult PLUGIN_API getState (IBStream* state) SMTG_OVERRIDE
+    {
+        IBStreamer s (state, kLittleEndian);
+        for (int i = 0; i < kNumParams; i++) s.writeDouble (pn[i]);
+        return kResultOk;
+    }
+
     tresult PLUGIN_API process (ProcessData& data) SMTG_OVERRIDE
     {
+        if (data.inputParameterChanges)
+        {
+            int32 nq = data.inputParameterChanges->getParameterCount ();
+            for (int32 q = 0; q < nq; q++)
+            {
+                IParamValueQueue* qu = data.inputParameterChanges->getParameterData (q);
+                if (!qu) continue;
+                ParamID id = qu->getParameterId ();
+                int32 pc = qu->getPointCount ();
+                if (pc <= 0 || id >= (ParamID)kNumParams) continue;
+                int32 off; ParamValue val;
+                if (qu->getPoint (pc - 1, off, val) == kResultTrue) pn[id] = val;
+            }
+        }
+
         int32 n = data.numSamples;
         if (data.numOutputs < 1 || !data.outputs[0].channelBuffers32 || n <= 0) return kResultOk;
         AudioBusBuffers& out = data.outputs[0];
@@ -158,30 +181,28 @@ public:
 private:
     static constexpr int NV = 16;
     Voice v[NV];
-    Params cur;
+    double pn[kNumParams];
     double sr = 44100.0;
     unsigned long long counter = 0;
-    std::string path1, path2;
 
     void handle (const Event& e)
     {
         if (e.type == Event::kNoteOnEvent)
         {
-            loadParams (path1, path2, cur);
             Voice* t = nullptr;
             for (auto& x : v) if (x.st == Voice::Idle) { t = &x; break; }
             if (!t) { t = &v[0]; for (auto& x : v) if (x.age < t->age) t = &x; }
-            t->p = cur;
+            t->p = fromNorm (pn);
             t->pitch = e.noteOn.pitch; t->ch = e.noteOn.channel;
             t->noteId = e.noteOn.noteId; t->tuning = e.noteOn.tuning;
             t->vel = e.noteOn.velocity;
             t->released = false; t->level = 0.f; t->st = Voice::A;
             t->phase = 0; t->ic1 = t->ic2 = 0; t->age = ++counter;
 
-            double semis = t->pitch + t->tuning / 100.0;       // mikrotonale Tonhöhe
+            double semis = t->pitch + t->tuning / 100.0;
             double freq = 440.0 * std::pow (2.0, (semis - 69.0) / 12.0);
             t->dt = freq / sr;
-            double fc = t->p.cutoff * std::pow (2.0, (semis - 60.0) / 12.0 * t->p.kf);   // Keyfollow
+            double fc = t->p.cutoff * std::pow (2.0, (semis - 60.0) / 12.0 * t->p.kf);
             fc = std::min (std::max (fc, 20.0), 0.45 * sr);
             double g = std::tan (3.14159265358979 * fc / sr), k = 1.0 / 0.707;
             t->a1 = 1.0 / (1.0 + g * (g + k)); t->a2 = g * t->a1; t->a3 = g * t->a2;
@@ -250,10 +271,199 @@ private:
     }
 };
 
+// ---------------- GUI (Win32) ----------------
+
+static void paramText (int id, double x, wchar_t* b, size_t n)
+{
+    switch (id)
+    {
+        case kAttack: case kDecay: case kRelease: swprintf (b, n, L"%.3f s", timeFromNorm (x)); break;
+        case kSustain: swprintf (b, n, L"%.2f", x); break;
+        case kCutoff: swprintf (b, n, L"%.0f Hz", cutoffFromNorm (x)); break;
+        case kKeyfollow: swprintf (b, n, L"%.2f", x); break;
+        case kGain: swprintf (b, n, L"%.1f dB", gainFromNorm (x)); break;
+        default: b[0] = 0;
+    }
+}
+
+class SynthView : public FObject, public IPlugView
+{
+public:
+    SynthView (EditController* c) : ctrl (c) {}
+
+    tresult PLUGIN_API isPlatformTypeSupported (FIDString type) SMTG_OVERRIDE
+    { return std::strcmp (type, kPlatformTypeHWND) == 0 ? kResultTrue : kResultFalse; }
+
+    tresult PLUGIN_API attached (void* parent, FIDString type) SMTG_OVERRIDE
+    {
+        if (std::strcmp (type, kPlatformTypeHWND) != 0) return kResultFalse;
+        registerClass ();
+        hwnd = CreateWindowExW (0, kClass, L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
+                                0, 0, kW, kH, (HWND)parent, nullptr, GetModuleHandleW (nullptr), this);
+        return hwnd ? kResultTrue : kResultFalse;
+    }
+    tresult PLUGIN_API removed () SMTG_OVERRIDE
+    {
+        if (hwnd) { DestroyWindow (hwnd); hwnd = nullptr; }
+        return kResultTrue;
+    }
+    tresult PLUGIN_API onWheel (float) SMTG_OVERRIDE { return kResultFalse; }
+    tresult PLUGIN_API onKeyDown (char16, int16, int16) SMTG_OVERRIDE { return kResultFalse; }
+    tresult PLUGIN_API onKeyUp (char16, int16, int16) SMTG_OVERRIDE { return kResultFalse; }
+    tresult PLUGIN_API getSize (ViewRect* size) SMTG_OVERRIDE
+    { if (!size) return kInvalidArgument; *size = ViewRect (0, 0, kW, kH); return kResultTrue; }
+    tresult PLUGIN_API onSize (ViewRect*) SMTG_OVERRIDE { return kResultTrue; }
+    tresult PLUGIN_API onFocus (TBool) SMTG_OVERRIDE { return kResultTrue; }
+    tresult PLUGIN_API setFrame (IPlugFrame*) SMTG_OVERRIDE { return kResultTrue; }
+    tresult PLUGIN_API canResize () SMTG_OVERRIDE { return kResultFalse; }
+    tresult PLUGIN_API checkSizeConstraint (ViewRect*) SMTG_OVERRIDE { return kResultTrue; }
+
+    OBJ_METHODS (SynthView, FObject)
+    DEFINE_INTERFACES
+        DEF_INTERFACE (IPlugView)
+    END_DEFINE_INTERFACES (FObject)
+    REFCOUNT_METHODS (FObject)
+
+private:
+    static constexpr int kW = 540, kH = 290;
+    static constexpr const wchar_t* kClass = L"SubSynthViewClass";
+    EditController* ctrl;
+    HWND hwnd = nullptr;
+    HWND ctl[kNumParams] {};
+    HWND txt[kNumParams] {};
+
+    static void registerClass ()
+    {
+        static bool done = false;
+        if (done) return;
+        INITCOMMONCONTROLSEX ic { sizeof (ic), ICC_BAR_CLASSES };
+        InitCommonControlsEx (&ic);
+        WNDCLASSW wc {};
+        wc.lpfnWndProc = wndProc;
+        wc.hInstance = GetModuleHandleW (nullptr);
+        wc.lpszClassName = kClass;
+        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.hCursor = LoadCursor (nullptr, IDC_ARROW);
+        RegisterClassW (&wc);
+        done = true;
+    }
+
+    static LRESULT CALLBACK wndProc (HWND h, UINT m, WPARAM w, LPARAM l)
+    {
+        SynthView* self = (SynthView*)GetWindowLongPtrW (h, GWLP_USERDATA);
+        if (m == WM_NCCREATE)
+            SetWindowLongPtrW (h, GWLP_USERDATA, (LONG_PTR)((CREATESTRUCTW*)l)->lpCreateParams);
+        else if (m == WM_CREATE && self) self->createControls (h);
+        else if (m == WM_HSCROLL && self) self->onSlider ((HWND)l);
+        else if (m == WM_COMMAND && self && HIWORD (w) == CBN_SELCHANGE) self->onCombo ((HWND)l);
+        return DefWindowProcW (h, m, w, l);
+    }
+
+    void createControls (HWND h)
+    {
+        static const wchar_t* names[kNumParams] = { L"Waveform", L"Attack", L"Decay", L"Sustain",
+                                                    L"Release", L"Cutoff", L"Keyfollow", L"Gain" };
+        HFONT font = (HFONT)GetStockObject (DEFAULT_GUI_FONT);
+        HINSTANCE inst = GetModuleHandleW (nullptr);
+        for (int i = 0; i < kNumParams; i++)
+        {
+            int y = 15 + i * 32;
+            HWND lab = CreateWindowExW (0, L"STATIC", names[i], WS_CHILD | WS_VISIBLE, 15, y + 4, 100, 20, h, nullptr, inst, nullptr);
+            SendMessageW (lab, WM_SETFONT, (WPARAM)font, TRUE);
+            double x = ctrl->getParamNormalized (i);
+            if (i == kWave)
+            {
+                ctl[i] = CreateWindowExW (0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
+                                          125, y, 160, 120, h, nullptr, inst, nullptr);
+                SendMessageW (ctl[i], WM_SETFONT, (WPARAM)font, TRUE);
+                const wchar_t* w[4] = { L"Sawtooth", L"Sine", L"Square", L"Triangle" };
+                for (auto s : w) SendMessageW (ctl[i], CB_ADDSTRING, 0, (LPARAM)s);
+                SendMessageW (ctl[i], CB_SETCURSEL, (WPARAM)(int)(x * 3.0 + 0.5), 0);
+            }
+            else
+            {
+                ctl[i] = CreateWindowExW (0, TRACKBAR_CLASSW, L"", WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS,
+                                          125, y, 290, 26, h, nullptr, inst, nullptr);
+                SendMessageW (ctl[i], TBM_SETRANGE, TRUE, MAKELONG (0, 1000));
+                SendMessageW (ctl[i], TBM_SETPOS, TRUE, (LPARAM)(x * 1000.0 + 0.5));
+                txt[i] = CreateWindowExW (0, L"STATIC", L"", WS_CHILD | WS_VISIBLE, 425, y + 4, 100, 20, h, nullptr, inst, nullptr);
+                SendMessageW (txt[i], WM_SETFONT, (WPARAM)font, TRUE);
+                updateText (i, x);
+            }
+        }
+    }
+
+    void updateText (int i, double x)
+    {
+        if (!txt[i]) return;
+        wchar_t b[64];
+        paramText (i, x, b, 64);
+        SetWindowTextW (txt[i], b);
+    }
+
+    void apply (int i, double x)
+    {
+        ctrl->beginEdit (i);
+        ctrl->setParamNormalized (i, x);
+        ctrl->performEdit (i, x);
+        ctrl->endEdit (i);
+    }
+
+    void onSlider (HWND c)
+    {
+        for (int i = 1; i < kNumParams; i++)
+            if (ctl[i] == c)
+            {
+                double x = SendMessageW (c, TBM_GETPOS, 0, 0) / 1000.0;
+                apply (i, x);
+                updateText (i, x);
+            }
+    }
+
+    void onCombo (HWND c)
+    {
+        if (ctl[kWave] != c) return;
+        int idx = (int)SendMessageW (c, CB_GETCURSEL, 0, 0);
+        if (idx >= 0) apply (kWave, idx / 3.0);
+    }
+};
+
 class SynthController : public EditController
 {
 public:
     static FUnknown* createInstance (void*) { return (IEditController*)new SynthController; }
+
+    tresult PLUGIN_API initialize (FUnknown* context) SMTG_OVERRIDE
+    {
+        tresult r = EditController::initialize (context);
+        if (r != kResultOk) return r;
+        auto* w = new StringListParameter (STR16 ("Waveform"), kWave);
+        w->appendString (STR16 ("Sawtooth")); w->appendString (STR16 ("Sine"));
+        w->appendString (STR16 ("Square"));   w->appendString (STR16 ("Triangle"));
+        parameters.addParameter (w);
+        const TChar* nm[] = { u"", u"Attack", u"Decay", u"Sustain", u"Release", u"Cutoff", u"Keyfollow", u"Gain" };
+        for (int i = 1; i < kNumParams; i++)
+            parameters.addParameter (new Parameter (nm[i], i, nullptr, defaultNorm (i), 0, ParameterInfo::kCanAutomate));
+        return kResultOk;
+    }
+
+    tresult PLUGIN_API setComponentState (IBStream* state) SMTG_OVERRIDE
+    {
+        IBStreamer s (state, kLittleEndian);
+        for (int i = 0; i < kNumParams; i++)
+        {
+            double d;
+            if (!s.readDouble (d)) return kResultFalse;
+            setParamNormalized (i, d);
+        }
+        return kResultOk;
+    }
+
+    IPlugView* PLUGIN_API createView (FIDString name) SMTG_OVERRIDE
+    {
+        if (name && std::strcmp (name, ViewType::kEditor) == 0) return new SynthView (this);
+        return nullptr;
+    }
 };
 
 bool InitModule () { return true; }
@@ -261,7 +471,7 @@ bool DeinitModule () { return true; }
 
 BEGIN_FACTORY_DEF ("SubSynth", "https://example.com", "mailto:none@example.com")
     DEF_CLASS2 (INLINE_UID_FROM_FUID (ProcUID), PClassInfo::kManyInstances, kVstAudioEffectClass,
-                "SubSynth", Vst::kDistributable, "Instrument|Synth", "0.1.0", "VST 3.7", SynthProcessor::createInstance)
+                "SubSynth", Vst::kDistributable, "Instrument|Synth", "0.2.0", "VST 3.7", SynthProcessor::createInstance)
     DEF_CLASS2 (INLINE_UID_FROM_FUID (CtrlUID), PClassInfo::kManyInstances, kVstComponentControllerClass,
-                "SubSynth Controller", 0, "", "0.1.0", "VST 3.7", SynthController::createInstance)
+                "SubSynth Controller", 0, "", "0.2.0", "VST 3.7", SynthController::createInstance)
 END_FACTORY
