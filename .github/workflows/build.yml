@@ -12,8 +12,15 @@ jobs:
       - name: Configure
         run: cmake -B build
       - name: Build
-        run: cmake --build build --config Release
+        run: cmake --build build --config Release --target SubSynth
+      - name: Collect
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          $d = Get-ChildItem -Path build -Recurse -Directory -Filter SubSynth.vst3 | Select-Object -First 1
+          if ($d) { Copy-Item $d.FullName -Destination out -Recurse }
+          else { $f = Get-ChildItem -Path build -Recurse -File -Filter SubSynth.vst3 | Select-Object -First 1; Copy-Item $f.FullName -Destination out }
       - uses: actions/upload-artifact@v4
         with:
-          name: MidiLogger-vst3
-          path: build/VST3
+          name: SubSynth-vst3
+          path: out
