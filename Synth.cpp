@@ -23,9 +23,10 @@ using namespace Steinberg::Vst;
 static const FUID ProcUID (0x53554253, 0x594E5448, 0x50524F43, 0x00000001);
 static const FUID CtrlUID (0x53554253, 0x594E5448, 0x43545252, 0x00000002);
 
-enum { kWave, kAttack, kDecay, kSustain, kRelease, kCutoff, kKeyfollow, kGain, kHarmonics, kTilt, kNumParams };
+enum { kWave, kAttack, kDecay, kSustain, kRelease, kCutoff, kKeyfollow, kGain, kHarmonics, kTilt, kOddEven, kNumParams };
 static const int kNumWaves = 5;      // saw, sine, square, triangle, additive
 static const int kMaxHarm = 24;
+static const int kNumKnobs = 10;
 static const double kMaxKeyfollow = 1.5;
 
 static double timeFromNorm (double x)   { return 0.001 * std::pow (5000.0, x); }
@@ -50,7 +51,7 @@ static double defaultNorm (int i)
         case kKeyfollow: return 0.5 / kMaxKeyfollow;
         case kGain: return normFromGain (-12.0);
         case kHarmonics: return 7.0 / (kMaxHarm - 1);
-        default: return 0.5;
+        default: return 0.5;     // Tilt, Odd/Even: Mitte
     }
 }
 
@@ -60,6 +61,7 @@ struct Params
     float a = 0.01f, d = 0.2f, s = 0.7f, r = 0.3f;
     float cutoff = 4000.f, kf = 0.5f, gain = -12.f;
     double tilt = 1.0;
+    double oddEven = 0.0;     // -1 = nur ungerade, +1 = nur gerade Obertöne (Grundton bleibt)
 };
 
 static Params fromNorm (const double* pn)
@@ -75,6 +77,7 @@ static Params fromNorm (const double* pn)
     p.kf = (float)(pn[kKeyfollow] * kMaxKeyfollow);
     p.gain = (float)gainFromNorm (pn[kGain]);
     p.tilt = tiltFromNorm (pn[kTilt]);
+    p.oddEven = (pn[kOddEven] - 0.5) * 2.0;
     return p;
 }
 
@@ -277,6 +280,12 @@ private:
             for (int h = 1; h <= x.nh; h++)
             {
                 double a = std::pow ((double)h, -lp.tilt);   // 1/n^p
+                if (h > 1)
+                {
+                    bool even = (h % 2) == 0;
+                    if (even && lp.oddEven < 0.0) a *= 1.0 + lp.oddEven;
+                    if (!even && lp.oddEven > 0.0) a *= 1.0 - lp.oddEven;
+                }
                 x.amp[h - 1] = a;
                 sum += a * a;
             }
@@ -374,16 +383,17 @@ static void paramText (int id, double x, wchar_t* b, size_t n)
         case kGain: swprintf (b, n, L"%.1f dB", gainFromNorm (x)); break;
         case kHarmonics: swprintf (b, n, L"%d", harmFromNorm (x)); break;
         case kTilt: swprintf (b, n, L"%+.0f%%", (x - 0.5) * 200.0); break;
+        case kOddEven: swprintf (b, n, L"%+.0f%%", (x - 0.5) * 200.0); break;
         default: b[0] = 0;
     }
 }
 
 struct KnobSpec { int id; const wchar_t* name; int row, col; };
-static const KnobSpec kKnobs[9] = {
+static const KnobSpec kKnobs[kNumKnobs] = {
     { kAttack, L"Attack", 0, 0 }, { kDecay, L"Decay", 0, 1 }, { kSustain, L"Sustain", 0, 2 },
     { kRelease, L"Release", 0, 3 }, { kGain, L"Gain", 0, 4 },
     { kCutoff, L"Cutoff", 1, 0 }, { kKeyfollow, L"Keyfollow", 1, 1 },
-    { kHarmonics, L"Harmonics", 1, 2 }, { kTilt, L"Boost / Damp", 1, 3 } };
+    { kHarmonics, L"Harmonics", 1, 2 }, { kTilt, L"Damp / Boost", 1, 3 }, { kOddEven, L"Odd / Even", 1, 4 } };
 static const wchar_t* kWaveNames[kNumWaves] = { L"Saw", L"Sine", L"Square", L"Triangle", L"Additive" };
 
 struct ParamSender { virtual void sendParam (int id, double x) = 0; };
@@ -524,12 +534,12 @@ private:
     bool knobEnabled (int idx) const
     {
         int id = kKnobs[idx].id;
-        if (id != kHarmonics && id != kTilt) return true;
+        if (id != kHarmonics && id != kTilt && id != kOddEven) return true;
         return (int)(ctrl->getParamNormalized (kWave) * (kNumWaves - 1) + 0.5) == kNumWaves - 1;
     }
     int hitKnob (int mx, int my) const
     {
-        for (int i = 0; i < 9; i++)
+        for (int i = 0; i < kNumKnobs; i++)
         {
             int cx, cy, r; knobGeom (i, cx, cy, r);
             double dx = mx - cx, dy = my - cy, rr = r * 1.25;
@@ -623,7 +633,7 @@ private:
         HGDIOBJ oldFont = SelectObject (mem, fTitle);
         SetTextColor (mem, PINK_TEXT);
         RECT tr { X (25), Y (8), X (400), Y (52) };
-        DrawTextW (mem, L"SubSynth", -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        DrawTextW (mem, L"SunnyBoy", -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
         // Wellenform-Tasten
         int curWave = (int)(ctrl->getParamNormalized (kWave) * (kNumWaves - 1) + 0.5);
@@ -644,7 +654,7 @@ private:
         }
 
         // Drehregler
-        for (int i = 0; i < 9; i++)
+        for (int i = 0; i < kNumKnobs; i++)
         {
             const KnobSpec& k = kKnobs[i];
             int cx, cy, r; knobGeom (i, cx, cy, r);
@@ -723,7 +733,8 @@ public:
         w->appendString (STR16 ("Square"));   w->appendString (STR16 ("Triangle"));
         w->appendString (STR16 ("Additive"));
         parameters.addParameter (w);
-        const TChar* nm[] = { u"", u"Attack", u"Decay", u"Sustain", u"Release", u"Cutoff", u"Keyfollow", u"Gain", u"Harmonics", u"Boost Damp" };
+        const TChar* nm[] = { u"", u"Attack", u"Decay", u"Sustain", u"Release", u"Cutoff", u"Keyfollow", u"Gain",
+                              u"Harmonics", u"Damp Boost", u"Odd Even" };
         for (int i = 1; i < kNumParams; i++)
         {
             int steps = (i == kHarmonics) ? (kMaxHarm - 1) : 0;
@@ -766,9 +777,9 @@ public:
 bool InitModule () { return true; }
 bool DeinitModule () { return true; }
 
-BEGIN_FACTORY_DEF ("SubSynth", "https://example.com", "mailto:none@example.com")
+BEGIN_FACTORY_DEF ("SunnyBoy", "https://example.com", "mailto:none@example.com")
     DEF_CLASS2 (INLINE_UID_FROM_FUID (ProcUID), PClassInfo::kManyInstances, kVstAudioEffectClass,
-                "SubSynth", Vst::kDistributable, "Instrument|Synth", "0.4.0", "VST 3.7", SynthProcessor::createInstance)
+                "SunnyBoy", Vst::kDistributable, "Instrument|Synth", "0.5.0", "VST 3.7", SynthProcessor::createInstance)
     DEF_CLASS2 (INLINE_UID_FROM_FUID (CtrlUID), PClassInfo::kManyInstances, kVstComponentControllerClass,
-                "SubSynth Controller", 0, "", "0.4.0", "VST 3.7", SynthController::createInstance)
+                "SunnyBoy Controller", 0, "", "0.5.0", "VST 3.7", SynthController::createInstance)
 END_FACTORY
